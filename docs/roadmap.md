@@ -8,7 +8,7 @@ This file tracks active and future work. Completed milestone history lives in
 
 - Active branch line: `develop`
 - Canonical API path: `/api/v1` (`/api/v0` is a frozen compatibility alias)
-- Current implementation version: `1.1.9`
+- Current implementation version: `1.1.10`
 - Earlier `v0.x` implementation milestones: complete
 - Remaining release work is controlled by the `CLX` Jira v1 delivery plan and
   the coordinated release-candidate gate.
