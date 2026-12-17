@@ -1,0 +1,11 @@
+# CashLenX repository-owned backup schedule.
+[Unit]
+Description=CashLenX daily backup timer (Asia/Shanghai)
+
+[Timer]
+OnCalendar=*-*-* 03:30:00 Asia/Shanghai
+Persistent=true
+Unit=cashlenx-backup.service
+
+[Install]
+WantedBy=timers.target

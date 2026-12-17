@@ -1,0 +1,12 @@
+# CashLenX repository-owned backup schedule.
+[Unit]
+Description=CashLenX encrypted database backup schedule
+
+[Service]
+Type=oneshot
+User=root
+Group=root
+WorkingDirectory=@PROJECT_DIR@
+Environment=ENV_FILE=@ENV_FILE@
+ExecStart=/bin/bash @PROJECT_DIR@/scripts/data-protection/scheduled-backup.sh
+UMask=0077

@@ -607,6 +607,11 @@ Repo scripts include:
   independent MySQL project
 - `scripts/data-protection/backup.sh` and `restore-drill.sh` for encrypted
   database-level protection and disposable recovery evidence
+- `scripts/data-protection/scheduled-backup.sh` for serialized timezone-local
+  daily/Sunday/month-start tiers; `install-schedule.sh install|uninstall` owns
+  the root systemd service/timer without starting backups during installation
+- `test/scripts/data-protection-schedule-smoke.sh` for isolated scheduler and
+  scratch-only installer checks (no database, systemd, or network access)
 - `test/scripts/api-smoke.sh`
 - `test/scripts/budget-smoke.ps1`
 - `test/scripts/data-protection-smoke.ps1`
