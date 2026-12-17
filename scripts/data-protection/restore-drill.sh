@@ -149,7 +149,7 @@ case "$database_type" in
       echo "Restore-drill image is not available locally: $image" >&2
       exit 1
     }
-    docker run --detach --rm --network none --name "$container_name" \
+    docker run --detach --network none --name "$container_name" \
       --env MONGO_INITDB_ROOT_USERNAME=drill \
       --env MONGO_INITDB_ROOT_PASSWORD="$drill_password" \
       --env MONGO_INITDB_DATABASE="$database_name" \
@@ -187,7 +187,7 @@ case "$database_type" in
       echo "Restore-drill image is not available locally: $image" >&2
       exit 1
     }
-    docker run --detach --rm --network none --name "$container_name" \
+    docker run --detach --network none --name "$container_name" \
       --tmpfs /var/lib/mysql:rw,noexec,nosuid,size=1g \
       --env MYSQL_ROOT_PASSWORD="$drill_password" \
       --env MYSQL_DATABASE="$database_name" \
