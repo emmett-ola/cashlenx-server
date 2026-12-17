@@ -288,25 +288,38 @@ report_runtime_capabilities() {
   fi
 }
 
-diagnose_container() {
-  local container_name="$1" image_ref="$2" network_name="$3"
+compose_start_container() {
+  local container_name="$1" image_ref="$2" service="$3"
   shift 3
-  validate_container_name "$container_name"
-  local requested_image_id effective_image_id effective_image_ref state
-  local identity_ok=true label container_label image_label label_format resolved_image_ref
-  printf 'diagnostic=%s\n' "${LIFECYCLE_DIAGNOSTIC_MODE:-status}"
-  report_runtime_capabilities
-  printf 'container=%s\nrequested_image=%s\nnetwork=%s\n' "$container_name" "$image_ref" "$network_name"
-  if ! requested_image_id="$(container image inspect "$image_ref" --format '{{.Id}}' 2>/dev/null)"; then
-    printf 'image=missing\n'; return 1
+  if container_inspect "$container_name" >/dev/null 2>&1 &&
+    ! verify_container_image "$container_name" "$image_ref" >/dev/null; then
+    compose_up_quiet "$@" up -d --no-build --pull never --remove-orphans --force-recreate "$service"
+  else
+    compose_up_quiet "$@" up -d --no-build --pull never --remove-orphans "$service"
   fi
-  printf 'requested_image_id=%s\n' "$requested_image_id"
-  if ! container network inspect "$network_name" >/dev/null 2>&1; then printf 'network_state=missing\n'; return 1; fi
-  printf 'network_state=available\n'
-  if ! state="$(container_inspect --format '{{.State.Status}}' "$container_name" 2>/dev/null)"; then
-    printf 'container_state=missing\n'; return 1
+}
+
+wait_for_container_image() {
+  local container_name="$1" image_ref="$2"
+  shift 2
+  # The generic probe announces readiness before identity has been verified.
+  wait_for_container_command "$container_name" "$@" >/dev/null || return 1
+  if ! verify_container_image "$container_name" "$image_ref" >/dev/null; then
+    lifecycle_error "Container image identity mismatch after readiness: $container_name"
+    return 1
   fi
-  printf 'container_state=%s\n' "$state"
+  printf 'Container is ready: %s\n' "$container_name"
+}
+
+verify_container_image() {
+  local container_name="$1" image_ref="$2" requested_image_id="${3:-}"
+  local effective_image_id effective_image_ref resolved_image_ref
+  local identity_ok=true label container_label image_label label_format
+  if (($# < 3)); then
+    if ! requested_image_id="$(container image inspect "$image_ref" --format '{{.Id}}' 2>/dev/null)"; then
+      printf 'image=missing\n'; return 1
+    fi
+  fi
   effective_image_id="$(container_inspect --format '{{.Image}}' "$container_name" 2>/dev/null || true)"
   effective_image_ref="$(container_inspect --format '{{.Config.Image}}' "$container_name" 2>/dev/null || true)"
   # Docker returns a config digest; nerdctl can return the image reference.
@@ -331,6 +344,27 @@ diagnose_container() {
   printf 'effective_image=%s\neffective_image_id=%s\n' "${effective_image_ref:-unknown}" "${effective_image_id:-unknown}"
   if [[ "$identity_ok" != true || "$requested_image_id" != sha256:?* || "$effective_image_id" != "$requested_image_id" ]]; then printf 'image_identity=mismatch\n'; return 1; fi
   printf 'image_identity=verified\n'
+}
+
+diagnose_container() {
+  local container_name="$1" image_ref="$2" network_name="$3"
+  shift 3
+  validate_container_name "$container_name"
+  local requested_image_id state
+  printf 'diagnostic=%s\n' "${LIFECYCLE_DIAGNOSTIC_MODE:-status}"
+  report_runtime_capabilities
+  printf 'container=%s\nrequested_image=%s\nnetwork=%s\n' "$container_name" "$image_ref" "$network_name"
+  if ! requested_image_id="$(container image inspect "$image_ref" --format '{{.Id}}' 2>/dev/null)"; then
+    printf 'image=missing\n'; return 1
+  fi
+  printf 'requested_image_id=%s\n' "$requested_image_id"
+  if ! container network inspect "$network_name" >/dev/null 2>&1; then printf 'network_state=missing\n'; return 1; fi
+  printf 'network_state=available\n'
+  if ! state="$(container_inspect --format '{{.State.Status}}' "$container_name" 2>/dev/null)"; then
+    printf 'container_state=missing\n'; return 1
+  fi
+  printf 'container_state=%s\n' "$state"
+  verify_container_image "$container_name" "$image_ref" "$requested_image_id" || return 1
   if [[ "$state" != "running" ]]; then printf 'health=unavailable\n'; return 1; fi
   if container exec "$container_name" "$@" >/dev/null 2>&1; then printf 'health=healthy\n'; return 0; fi
   printf 'health=unhealthy\n'; return 1

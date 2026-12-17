@@ -78,6 +78,6 @@ compose_args=(--env-file "$env_file" -f "$compose_file")
 compose_preflight "${compose_args[@]}"
 preflight_mongodb_storage
 ensure_network "$network_name"
-compose_up_quiet "${compose_args[@]}" up -d --no-build --pull never --remove-orphans mongodb
-wait_for_container_command "$container_name" sh -ec \
+compose_start_container "$container_name" "$MONGO_IMAGE" mongodb "${compose_args[@]}"
+wait_for_container_image "$container_name" "$MONGO_IMAGE" sh -ec \
   'test "$(cat /proc/1/comm)" = mongod && mongosh --quiet --username "$MONGO_INITDB_ROOT_USERNAME" --password "$MONGO_INITDB_ROOT_PASSWORD" --authenticationDatabase admin --eval "db.runCommand({ ping: 1 }).ok" "127.0.0.1:${MONGO_CONTAINER_PORT:-27017}/${MONGO_INITDB_DATABASE}" >/dev/null'

@@ -5,6 +5,8 @@ project_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd -P)"
 fake_dir="$(mktemp -d)"
 fake_log="$fake_dir/docker.log"
 fake_stop_marker="$fake_dir/stopped"
+fake_recreate_marker="$fake_dir/recreated"
+fake_create_marker="$fake_dir/created"
 api_env="$(mktemp "$project_dir/.env.lifecycle-api.XXXXXX")"
 mysql_env="$(mktemp "$project_dir/.env.lifecycle-mysql.XXXXXX")"
 smtp_env="$(mktemp "$project_dir/.env.lifecycle-smtp.XXXXXX")"
@@ -62,8 +64,10 @@ if [[ "${1:-}" == "compose" && "$*" == *" config --quiet"* ]]; then
   [[ "${FAKE_CONFIG_SUPPORTED:-true}" == "true" ]]
   exit
 fi
-if [[ "${1:-}" == "compose" && "$*" == *" up "* && -n "${FAKE_SECRET_OUTPUT:-}" ]]; then
-  printf '%s\n' "$FAKE_SECRET_OUTPUT" >&2
+if [[ "${1:-}" == "compose" && "$*" == *" up "* ]]; then
+  if [[ -n "${FAKE_SECRET_OUTPUT:-}" ]]; then printf '%s\n' "$FAKE_SECRET_OUTPUT" >&2; fi
+  if [[ "$*" == *" --force-recreate "* ]]; then : > "$FAKE_RECREATE_MARKER"; fi
+  : > "$FAKE_CREATE_MARKER"
 fi
 if [[ "${1:-}" == "network" && "${2:-}" == "inspect" ]]; then
   if [[ "$*" == *"--format"* ]]; then
@@ -105,7 +109,12 @@ if [[ "${1:-}" == "inspect" && "${FAKE_SAME_NAME_IMAGE_CONTAINER:-false}" == "tr
   exit 1
 fi
 if [[ "${1:-}" == "container" && "${2:-}" == "inspect" ]]; then
-  [[ "${FAKE_CONTAINER_EXISTS:-true}" == "true" ]] || exit 1
+  [[ "${FAKE_CONTAINER_EXISTS:-true}" == "true" || -e "${FAKE_CREATE_MARKER:-}" ]] || exit 1
+  if [[ -e "${FAKE_RECREATE_MARKER:-}" && "${FAKE_PERSISTENT_STALE:-false}" != true ]]; then
+    if [[ "${FAKE_CONTAINER_IMAGE:-}" == sha256:* ]]; then FAKE_CONTAINER_IMAGE=sha256:fake; fi
+    FAKE_CONTAINER_VERSION="$FAKE_IMAGE_VERSION"
+    FAKE_CONTAINER_REVISION="$FAKE_IMAGE_REVISION"
+  fi
   case "$*" in
     *State.Status*) if [[ -e "$FAKE_STOP_MARKER" ]]; then printf '%s\n' exited; else printf '%s\n' "${FAKE_CONTAINER_STATUS:-running}"; fi ;;
     *State.ExitCode*) printf '%s\n' "${FAKE_EXIT_CODE:-0}" ;;
@@ -169,7 +178,7 @@ fake_image_revision="$(git -C "$project_dir" rev-parse HEAD)"
 
 reset_log() {
   : > "$fake_log"
-  rm -f "$fake_stop_marker"
+  rm -f "$fake_stop_marker" "$fake_recreate_marker" "$fake_create_marker"
 }
 
 run_script() {
@@ -189,6 +198,9 @@ run_script() {
     FAKE_IMAGE_EXISTS="${FAKE_IMAGE_EXISTS:-true}" \
     FAKE_STORAGE_FILESYSTEM="${FAKE_STORAGE_FILESYSTEM:-ext2/ext3}" \
     FAKE_STOP_MARKER="$fake_stop_marker" \
+    FAKE_RECREATE_MARKER="$fake_recreate_marker" \
+    FAKE_CREATE_MARKER="$fake_create_marker" \
+    FAKE_PERSISTENT_STALE="${FAKE_PERSISTENT_STALE:-false}" \
     FAKE_IMAGE_VERSION="$fake_image_version" \
     FAKE_IMAGE_REVISION="$fake_image_revision" \
     ENV_FILE="$selected_env" \
@@ -209,6 +221,25 @@ assert_log_not_contains() {
     echo "Unexpected fake Docker call containing: $unexpected" >&2
     return 1
   fi
+}
+
+assert_identity_after_readiness() {
+  local container_name="$1"
+  awk -v probe="exec $container_name sh -ec " \
+    -v identity="container inspect --format {{.Image}} $container_name" '
+    index($0, probe) == 1 { ready = NR }
+    $0 == identity && ready { verified = NR }
+    END { if (!ready || verified <= ready) exit 1 }
+  ' "$fake_log" || {
+    printf 'Expected image inspection after readiness for %s\n' "$container_name" >&2
+    return 1
+  }
+}
+
+assert_start_output() {
+  local output="$1" container_name="$2"
+  grep -Fx "Container is ready: $container_name" <<< "$output" >/dev/null
+  assert_identity_after_readiness "$container_name"
 }
 
 assert_rejected() {
@@ -370,6 +401,79 @@ for frontend in docker nerdctl; do
   grep -F 'diagnostic=doctor' <<< "$doctor_output" >/dev/null
   assert_log_contains "container inspect --format {{.State.Status}} cashlenx-server"
 done
+
+# Start must recreate only stale existing containers, then verify identity after
+# the unchanged health probe. A successful Compose call alone cannot update it.
+for frontend in docker nerdctl; do
+  for service in server mongodb mysql; do
+    case "$service" in
+      server) start_script=scripts/start.sh; selected_env="$api_env_name"; requested_ref=cashlenx-server:latest ;;
+      mongodb) start_script=scripts/dependencies/mongodb/start.sh; selected_env="$api_env_name"; requested_ref='mongo:7.0@sha256:' ;;
+      mysql) start_script=scripts/dependencies/mysql/start.sh; selected_env="$mysql_env_name"; requested_ref='mysql:8.0@sha256:' ;;
+    esac
+    container_name="cashlenx-$service"
+    mutable_ref="docker.io/library/$service:production"
+    for matching_image in sha256:fake "$mutable_ref"; do
+      reset_log
+      output="$(FAKE_FRONTEND_KIND="$frontend" FAKE_CONTAINER_IMAGE="$matching_image" run_script "$start_script" "$selected_env")"
+      assert_start_output "$output" "$container_name"
+      assert_log_not_contains '--force-recreate'
+      assert_log_contains "image inspect $requested_ref"
+      # A second unchanged start remains idempotent without resetting markers.
+      output="$(FAKE_FRONTEND_KIND="$frontend" FAKE_CONTAINER_IMAGE="$matching_image" run_script "$start_script" "$selected_env")"
+      assert_start_output "$output" "$container_name"
+      assert_log_not_contains '--force-recreate'
+    done
+
+    for stale_kind in digest revision version; do
+      stale_image="$mutable_ref"
+      stale_revision="$fake_image_revision"
+      stale_version="$fake_image_version"
+      case "$stale_kind" in
+        digest) stale_image=sha256:old ;;
+        revision) stale_revision=old-build ;;
+        version) stale_version=old-version ;;
+      esac
+      reset_log
+      output="$(FAKE_FRONTEND_KIND="$frontend" FAKE_CONTAINER_IMAGE="$stale_image" \
+        FAKE_CONTAINER_REVISION="$stale_revision" FAKE_CONTAINER_VERSION="$stale_version" \
+        run_script "$start_script" "$selected_env")"
+      assert_log_contains "--force-recreate $service"
+      [[ -e "$fake_recreate_marker" ]]
+      assert_start_output "$output" "$container_name"
+
+      reset_log
+      if output="$(FAKE_FRONTEND_KIND="$frontend" FAKE_CONTAINER_IMAGE="$stale_image" \
+        FAKE_CONTAINER_REVISION="$stale_revision" FAKE_CONTAINER_VERSION="$stale_version" \
+        FAKE_PERSISTENT_STALE=true FAKE_HEALTHY=true run_script "$start_script" "$selected_env" 2>&1)"; then
+        printf 'Expected healthy stale %s on %s to fail start (%s)\n' "$service" "$frontend" "$stale_kind" >&2
+        exit 1
+      else
+        start_exit=$?
+      fi
+      [[ "$start_exit" == 1 ]]
+      assert_log_contains "--force-recreate $service"
+      assert_identity_after_readiness "$container_name"
+      grep -F 'Container image identity mismatch after readiness:' <<< "$output" >/dev/null
+      if grep -F 'Container is ready:' <<< "$output" >/dev/null; then
+        printf 'Stale %s incorrectly announced readiness\n' "$service" >&2; exit 1
+      fi
+    done
+
+    reset_log
+    output="$(FAKE_FRONTEND_KIND="$frontend" FAKE_CONTAINER_EXISTS=false run_script "$start_script" "$selected_env")"
+    assert_start_output "$output" "$container_name"
+    assert_log_not_contains '--force-recreate'
+    assert_log_contains "--remove-orphans $service"
+    [[ -e "$fake_create_marker" ]]
+  done
+done
+
+reset_log
+output="$(SERVER_IMAGE_NAME=custom/server SERVER_IMAGE_TAG=production run_script scripts/start.sh)"
+assert_start_output "$output" cashlenx-server
+assert_log_contains 'image inspect custom/server:production'
+assert_log_not_contains '--force-recreate'
 
 # Model nerdctl 2.2.2's real .Image and Config.Image reference shape,
 # independent of the detected frontend name. Successful substitutions assert 0.

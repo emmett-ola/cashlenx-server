@@ -128,7 +128,8 @@ container_name="$(read_config_value BACKEND_CONTAINER_NAME cashlenx-server)"
 export RUNTIME_ENV_FILE="../$env_relative"
 compose_args=(--env-file "$env_file" -f "$compose_file")
 compose_preflight "${compose_args[@]}"
+image_ref="$(resolve_image_ref SERVER_IMAGE_NAME cashlenx-server SERVER_IMAGE_TAG latest)"
 ensure_network "$network_name"
-compose_up_quiet "${compose_args[@]}" up -d --no-build --pull never --remove-orphans server
-wait_for_container_command "$container_name" sh -ec \
+compose_start_container "$container_name" "$image_ref" server "${compose_args[@]}"
+wait_for_container_image "$container_name" "$image_ref" sh -ec \
   'wget -q -T 3 -O /dev/null "http://127.0.0.1:${SERVER_PORT:-10063}/api/${API_VERSION:-v1}/open/health"'

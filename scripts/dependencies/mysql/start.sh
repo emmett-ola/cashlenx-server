@@ -79,6 +79,6 @@ compose_args=(--env-file "$env_file" -f "$compose_file")
 compose_preflight "${compose_args[@]}"
 verify_dependency_image_version mysql
 ensure_network "$network_name"
-compose_up_quiet "${compose_args[@]}" up -d --no-build --pull never --remove-orphans mysql
-wait_for_container_command "$container_name" sh -ec \
+compose_start_container "$container_name" "$MYSQL_IMAGE" mysql "${compose_args[@]}"
+wait_for_container_image "$container_name" "$MYSQL_IMAGE" sh -ec \
   'mysqladmin ping -h 127.0.0.1 -uroot -p"$MYSQL_ROOT_PASSWORD" --silent'
