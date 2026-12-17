@@ -293,6 +293,7 @@ diagnose_container() {
   shift 3
   validate_container_name "$container_name"
   local requested_image_id effective_image_id effective_image_ref state
+  local identity_ok=true label container_label image_label label_format resolved_image_ref
   printf 'diagnostic=%s\n' "${LIFECYCLE_DIAGNOSTIC_MODE:-status}"
   report_runtime_capabilities
   printf 'container=%s\nrequested_image=%s\nnetwork=%s\n' "$container_name" "$image_ref" "$network_name"
@@ -308,8 +309,27 @@ diagnose_container() {
   printf 'container_state=%s\n' "$state"
   effective_image_id="$(container_inspect --format '{{.Image}}' "$container_name" 2>/dev/null || true)"
   effective_image_ref="$(container_inspect --format '{{.Config.Image}}' "$container_name" 2>/dev/null || true)"
+  # Docker returns a config digest; nerdctl can return the image reference.
+  # Resolve references locally, never substituting a manifest digest for .Id.
+  if [[ "$effective_image_id" != sha256:* ]]; then
+    resolved_image_ref="$effective_image_id"
+    if [[ -z "$resolved_image_ref" ]] || ! effective_image_id="$(container image inspect "$resolved_image_ref" --format '{{.Id}}' 2>/dev/null)"; then
+      identity_ok=false
+    else
+      # A mutable tag may now point at a different build than the container.
+      for label in revision version; do
+        label_format="{{with index .Config.Labels \"org.opencontainers.image.$label\"}}{{.}}{{end}}"
+        if ! container_label="$(container_inspect --format "$label_format" "$container_name" 2>/dev/null)" ||
+          ! image_label="$(container image inspect "$resolved_image_ref" --format "$label_format" 2>/dev/null)"; then
+          identity_ok=false
+        elif [[ "$container_label" != "$image_label" ]]; then
+          identity_ok=false
+        fi
+      done
+    fi
+  fi
   printf 'effective_image=%s\neffective_image_id=%s\n' "${effective_image_ref:-unknown}" "${effective_image_id:-unknown}"
-  if [[ "$effective_image_id" != "$requested_image_id" ]]; then printf 'image_identity=mismatch\n'; return 1; fi
+  if [[ "$identity_ok" != true || "$requested_image_id" != sha256:?* || "$effective_image_id" != "$requested_image_id" ]]; then printf 'image_identity=mismatch\n'; return 1; fi
   printf 'image_identity=verified\n'
   if [[ "$state" != "running" ]]; then printf 'health=unavailable\n'; return 1; fi
   if container exec "$container_name" "$@" >/dev/null 2>&1; then printf 'health=healthy\n'; return 0; fi

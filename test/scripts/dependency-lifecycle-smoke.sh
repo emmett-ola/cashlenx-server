@@ -74,6 +74,10 @@ if [[ "${1:-}" == "network" && "${2:-}" == "inspect" ]]; then
 fi
 if [[ "${1:-}" == "image" && "${2:-}" == "inspect" ]]; then
   [[ "${FAKE_IMAGE_EXISTS:-true}" == "true" ]] || exit 1
+  if [[ "${3:-}" == "docker.io/library/other-server:production" ]]; then
+    printf '%s\n' 'sha256:different'; exit 0
+  fi
+  [[ "${3:-}" != "docker.io/library/unresolved:production" ]] || exit 1
   if [[ "$*" == *"org.opencontainers.image.version"* ]]; then
     printf '%s\n' "${FAKE_IMAGE_VERSION:-0.0.0}"
   elif [[ "$*" == *"org.opencontainers.image.revision"* ]]; then
@@ -105,13 +109,16 @@ if [[ "${1:-}" == "container" && "${2:-}" == "inspect" ]]; then
   case "$*" in
     *State.Status*) if [[ -e "$FAKE_STOP_MARKER" ]]; then printf '%s\n' exited; else printf '%s\n' "${FAKE_CONTAINER_STATUS:-running}"; fi ;;
     *State.ExitCode*) printf '%s\n' "${FAKE_EXIT_CODE:-0}" ;;
+    *org.opencontainers.image.version*) printf '%s\n' "${FAKE_CONTAINER_VERSION-$FAKE_IMAGE_VERSION}" ;;
+    *org.opencontainers.image.revision*) printf '%s\n' "${FAKE_CONTAINER_REVISION-$FAKE_IMAGE_REVISION}" ;;
     *Config.Image*)
+      if [[ -n "${FAKE_CONTAINER_IMAGE:-}" ]]; then printf '%s\n' "$FAKE_CONTAINER_IMAGE"; exit 0; fi
       case "$*" in
         *cashlenx-mongodb*) printf '%s\n' 'mongo:7.0@sha256:9854f7139445d766a9523571d6f047530c45547460ffcf8259eb2bf4264632ca' ;;
         *cashlenx-mysql*) printf '%s\n' 'mysql:8.0@sha256:7dcddc01f13bab2f15cde676d44d01f61fc9f99fe7785e86196dfc07d358ae2b' ;;
         *) printf '%s\n' 'cashlenx-server:latest' ;;
       esac ;;
-    *'{{.Image}}'*) printf '%s\n' 'sha256:fake' ;;
+    *'{{.Image}}'*) printf '%s\n' "${FAKE_CONTAINER_IMAGE:-sha256:fake}" ;;
   esac
   exit 0
 fi
@@ -362,6 +369,37 @@ for frontend in docker nerdctl; do
   doctor_output="$(FAKE_FRONTEND_KIND="$frontend" FAKE_SAME_NAME_IMAGE_CONTAINER=true run_script scripts/doctor.sh)"
   grep -F 'diagnostic=doctor' <<< "$doctor_output" >/dev/null
   assert_log_contains "container inspect --format {{.State.Status}} cashlenx-server"
+done
+
+# Model nerdctl 2.2.2's real .Image and Config.Image reference shape,
+# independent of the detected frontend name. Successful substitutions assert 0.
+for frontend in docker nerdctl; do
+  for diagnostic in status doctor; do
+    reset_log
+    output="$(FAKE_FRONTEND_KIND="$frontend" FAKE_CONTAINER_IMAGE=docker.io/library/cashlenx-server:production run_script "scripts/$diagnostic.sh")"
+    grep -Fx 'requested_image_id=sha256:fake' <<< "$output" >/dev/null
+    grep -Fx 'effective_image_id=sha256:fake' <<< "$output" >/dev/null
+    grep -Fx 'image_identity=verified' <<< "$output" >/dev/null
+    grep -Fx 'health=healthy' <<< "$output" >/dev/null
+    for different_image in docker.io/library/other-server:production sha256:different docker.io/library/unresolved:production; do
+      if output="$(FAKE_FRONTEND_KIND="$frontend" FAKE_CONTAINER_IMAGE="$different_image" run_script "scripts/$diagnostic.sh")"; then
+        printf 'Expected %s to reject different or unresolved identity\n' "$diagnostic" >&2; exit 1
+      fi
+      grep -Fx 'image_identity=mismatch' <<< "$output" >/dev/null
+    done
+    for moved_label in revision version; do
+      if [[ "$moved_label" == revision ]]; then
+        if output="$(FAKE_FRONTEND_KIND="$frontend" FAKE_CONTAINER_IMAGE=docker.io/library/cashlenx-server:production FAKE_CONTAINER_REVISION=old-build run_script "scripts/$diagnostic.sh")"; then
+          printf 'Expected moved revision to fail\n' >&2; exit 1
+        fi
+      else
+        if output="$(FAKE_FRONTEND_KIND="$frontend" FAKE_CONTAINER_IMAGE=docker.io/library/cashlenx-server:production FAKE_CONTAINER_VERSION=old-version run_script "scripts/$diagnostic.sh")"; then
+          printf 'Expected moved version to fail\n' >&2; exit 1
+        fi
+      fi
+      grep -Fx 'image_identity=mismatch' <<< "$output" >/dev/null
+    done
+  done
 done
 
 reset_log
